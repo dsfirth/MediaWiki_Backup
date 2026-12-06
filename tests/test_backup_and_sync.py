@@ -1,4 +1,5 @@
 import fcntl
+import shutil
 import unittest
 
 import test_backup_restore as fixtures
@@ -14,11 +15,14 @@ class BackupAndSyncTests(unittest.TestCase):
         self.password_file.chmod(0o600)
         self.rsync_log = self.root / "rsync-args.log"
         self.ssh_log = self.root / "ssh-args.log"
+        self.sshpass_log = self.root / "sshpass.log"
         self.env.update(RSYNC_LOG=str(self.rsync_log), SSH_LOG=str(self.ssh_log),
+                        SSHPASS_LOG=str(self.sshpass_log),
                         EXPECTED_NAS_PASSWORD="nas-test-only")
         rsync = self.bin / "rsync"
         rsync.write_text("""#!/usr/bin/env python3
 import os
+from pathlib import Path
 import shlex
 import subprocess
 import sys
@@ -29,12 +33,18 @@ with open(os.environ["RSYNC_LOG"], "ab") as log:
         log.write(arg.encode() + b"\\0")
 if os.environ.get("FAIL_RSYNC"):
     sys.exit(23)
+for arg in args:
+    if arg.startswith("--password-file="):
+        password = Path(arg.split("=", 1)[1]).read_text().rstrip("\\n")
+        if password != os.environ["EXPECTED_NAS_PASSWORD"]:
+            sys.exit(41)
 transport = shlex.split(args[args.index("-e") + 1])
 sys.exit(subprocess.run(transport + ["nas.test"]).returncode)
 """)
         rsync.chmod(0o700)
         sshpass = self.bin / "sshpass"
         sshpass.write_text("""#!/bin/bash
+printf 'used\\n' >> "$SSHPASS_LOG"
 if [ "$1" != -d ]; then
     echo 'SSH password must use a file descriptor' >&2
     exit 41
@@ -110,6 +120,73 @@ printf '%s\\0' "$@" >> "$SSH_LOG"
         self.assertFalse(list(self.backups.glob(".incomplete.*")))
         self.assertNotIn(fixtures.READ_ONLY, self.settings.read_text())
 
+    def test_module_destination_uses_rsync_password_file_and_existing_ssh_auth(self):
+        (self.bin / "sshpass").unlink()
+        result = self.run_nas("-r", "backup@nas.test::home/backup/")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        args = self.rsync_log.read_bytes().split(b"\0")
+        self.assertIn(b"backup@nas.test::home/backup/", args)
+        self.assertIn(f"--password-file={self.password_file}".encode(), args)
+        self.assertIn(b"--delete-delay", args)
+        self.assertNotIn(b"nas-test-only", self.rsync_log.read_bytes())
+        self.assertFalse(self.sshpass_log.exists())
+        ssh_args = self.ssh_log.read_bytes().split(b"\0")
+        self.assertIn(b"StrictHostKeyChecking=yes", ssh_args)
+        self.assertNotIn(b"PubkeyAuthentication=no", ssh_args)
+        self.assertNotIn(b"PreferredAuthentications=password", ssh_args)
+
+    def test_module_sync_failure_preserves_local_backup_and_exit_status(self):
+        result = self.run_nas("-r", "backup@nas.test::home/backup/", FAIL_RSYNC="1")
+        self.assertEqual(result.returncode, 23, result.stderr)
+        self.assertEqual(len(self.completed_sets()), 1)
+        self.assertIn("completed local backups are retained", result.stderr)
+
+    @unittest.skipUnless(shutil.which("rsync"), "rsync is needed for the local protocol test")
+    def test_real_rsync_module_transfer_and_retention_without_network(self):
+        real_rsync = shutil.which("rsync")
+        daemon_root = self.root / "module"
+        destination = daemon_root / "backup"
+        destination.mkdir(parents=True)
+        (destination / "expired.txt").write_text("old")
+        secrets = self.root / "synthetic-module-secrets"
+        secrets.write_text("backup:nas-test-only\n")
+        secrets.chmod(0o600)
+        config = self.root / "rsyncd.conf"
+        config.write_text(
+            f"use chroot = no\nlog file = {self.root / 'rsync-daemon.log'}\n"
+            f"[home]\npath = {daemon_root}\nread only = no\n"
+            f"auth users = backup\nsecrets file = {secrets}\n")
+        rsync = self.bin / "rsync"
+        rsync.unlink()
+        rsync.symlink_to(real_rsync)
+        ssh = self.bin / "ssh"
+        ssh.write_text("""#!/usr/bin/env python3
+import os
+import subprocess
+import sys
+
+args = sys.argv[1:]
+command = args.index("rsync")
+sys.exit(subprocess.run(
+    [os.environ["REAL_RSYNC"], "--config=" + os.environ["RSYNC_DAEMON_CONFIG"],
+     *args[command + 1:]],
+).returncode)
+""")
+        for _ in range(2):
+            result = self.run_nas(
+                "-r", "backup@nas.test::home/backup/", count="1",
+                REAL_RSYNC=real_rsync, RSYNC_DAEMON_CONFIG=str(config),
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            local = self.completed_sets()
+            self.assertEqual(len(local), 1)
+            self.assertEqual(sorted(p.name for p in destination.iterdir()),
+                             [local[0].name])
+            for file in local[0].iterdir():
+                self.assertEqual(file.read_bytes(),
+                                 (destination / local[0].name / file.name).read_bytes())
+        self.assertFalse(self.sshpass_log.exists())
+
     def test_failed_sync_keeps_completed_local_backup_and_returns_failure(self):
         result = self.run_nas(FAIL_RSYNC="1")
         self.assertEqual(result.returncode, 23, result.stderr)
@@ -167,6 +244,10 @@ printf '%s\\0' "$@" >> "$SSH_LOG"
             ("-r", "backup@nas.test:/"),
             ("-r", "backup@nas.test:/backups/../"),
             ("-r", "backup@nas.test:/backups;command"),
+            ("-r", "backup@nas.test::home/"),
+            ("-r", "backup@nas.test::home//"),
+            ("-r", "backup@nas.test::home/../backups"),
+            ("-r", "backup@nas.test::home/backup;command"),
             ("-P", ""),
         ]
         for args in cases:

@@ -12,14 +12,13 @@ Retention and NAS sync
 
 `backup-and-sync.sh` is an optional wrapper; the original scripts remain usable on
 their own. It runs `backup.sh`, keeps the newest N completed backup sets, and
-mirrors those retained sets to a dedicated NAS directory using rsync over
-password-authenticated SSH. `-s`, `-c`, `-f`, and `-p` are forwarded to `backup.sh`;
+mirrors those retained sets to a dedicated NAS directory using rsync over SSH.
+`-s`, `-c`, `-f`, and `-p` are forwarded to `backup.sh`;
 without those flags, backup behavior is unchanged.
 
-Install `rsync`, `sshpass`, OpenSSH's `ssh` client, and `flock` on the machine
-running the backups. The NAS must support SSH password authentication and have
-rsync available. No software needs to be installed on a separate development
-machine to run the isolated tests.
+Install `rsync`, OpenSSH's `ssh` client, and `flock` on the machine running the
+backups. Single-colon mode also requires `sshpass` and NAS SSH password
+authentication. The NAS needs rsync available in either mode.
 
 First, create a **dedicated** destination directory on the NAS, writable by its
 backup account. Connect interactively as the same local account that runs cron:
@@ -31,15 +30,25 @@ ssh NAS_USER@NAS_HOST
 Verify the NAS host-key fingerprint through a trusted source before accepting
 it. The wrapper requires an already trusted host key and refuses unknown or
 changed keys. Use a host alias in `~/.ssh/config` if you need a custom SSH port.
-The `-r` destination accepts a hostname, IPv4 address, or SSH host alias and an
-absolute path without spaces or `.` / `..` components.
+The `-r` destination accepts a hostname, IPv4 address, or SSH host alias.
+Destinations must not contain spaces or `.` / `..` components.
 
-For cron, create an owner-only NAS SSH password file using the hidden-prompt
-procedure in **MySQL credentials** below, substituting the NAS password for the
-MySQL password. The two passwords serve different accounts; use separate files.
-Pass the printed NAS password-file path with `-P`. Interactive wrapper runs
-without `-P` prompt for the NAS password instead. Passwords are supplied to
-`sshpass` through a file descriptor, not arguments or environment variables.
+There are two destination formats, with different meanings for `-P`:
+
+- `user@host:/absolute/path`: direct filesystem transfer. `-P` contains the
+  **SSH login password**, supplied to `sshpass` through a file descriptor.
+- `user@host::module/subdirectory`: rsync module transfer **over SSH**, matching
+  `rsync -e ssh --password-file=FILE ... user@host::module/subdirectory`.
+  `-P` contains the **rsync module password**, passed as `--password-file`.
+  SSH authenticates separately using your existing configuration. Cron requires
+  SSH login to work unattended, typically using an SSH key. `module` is a name
+  from the NAS rsync configuration, not an absolute filesystem directory.
+
+Create the password file as the cron account using a text editor: put only the
+appropriate password on one line, save it outside the wiki and repository, and
+set permissions to `600` (owner read/write only). A file such as `~/.nasrc` is
+fine; pass `-P "$HOME/.nasrc"`. Mode `400` is also accepted. The password must not
+appear in the command itself. Interactive runs without `-P` prompt instead.
 
 For example, keep seven backups:
 
@@ -53,6 +62,16 @@ A corresponding cron entry, with placeholders replaced, is:
 ```cron
 0 2 * * * /bin/bash "$HOME/GitHub/MediaWiki_Backup/backup-and-sync.sh" -d "$HOME/backup/MediaWiki" -w /var/www/wiki -n 7 -r 'NAS_USER@NAS_HOST:/NAS_BACKUP_DIR' -P /path/to/nas-password
 ```
+
+For an existing rsync module setup, use double colons and keep its module path:
+
+```cron
+0 2 * * * /bin/bash "$HOME/GitHub/MediaWiki_Backup/backup-and-sync.sh" -d "$HOME/backup/MediaWiki" -w /var/www/wiki -n 7 -r 'NAS_USER@NAS_HOST::MODULE/backup/' -P "$HOME/.nasrc"
+```
+
+For this entry, `.nasrc` must contain the same module password as the password
+file used by your previously working `rsync --password-file` command. This mode
+does not use `sshpass` or disable SSH key authentication.
 
 Each run creates a uniquely timestamped set under `<backup-dir>/completed/`,
 including when several backups run on the same day. A set is counted as one
@@ -134,6 +153,35 @@ Later user configuration (including `~/.my.cnf` and applicable login-path files)
 may override the temporary file's password. Explicit user and host arguments
 retain their previous precedence. The temporary file is not a way to disable
 other configuration or to protect secrets from the running account or root.
+
+Testing
+-------
+
+From the repository root, run the complete suite:
+
+```bash
+python3 -B -m unittest discover -s tests -v
+```
+
+Tests use Python's standard library; no Python packages are required. Run them
+on Linux with Bash, the usual GNU tools (including tar and gzip), and `flock`.
+The `-B` flag avoids creating Python bytecode cache files in the repository.
+
+The suite runs the real backup, restore, and wrapper scripts against temporary
+test files and fake MySQL, PHP, SSH, and sshpass commands. It covers successful
+runs, failed exports/imports, interruptions, credential handling, retention,
+and both NAS destination formats. No real wiki, database, or NAS is contacted.
+
+If rsync is installed, an additional protocol test performs an authenticated
+module transfer between temporary local directories, without opening a network
+listener. That test is skipped when rsync is unavailable; the remaining tests
+still run. Test files and directories are cleaned up automatically.
+
+To run only the wrapper tests:
+
+```bash
+python3 -B -m unittest discover -s tests -p test_backup_and_sync.py -v
+```
 
 Copyright [Sam Wilson](https://meta.wikimedia.org/wiki/User:Samwilson)
 2013 [CC-BY-SA](http://creativecommons.org/licenses/by-sa/3.0/au/)
