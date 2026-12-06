@@ -102,6 +102,10 @@ files there that are absent locally, including unrelated files. Never point
 `-r` at the NAS root or a shared directory. Decreasing N expires older sets
 after the next successful backup.
 
+Rsync preserves file timestamps but omits directory timestamps (`-O`). This
+avoids timestamp-setting failures on writable NAS directories owned by another
+account.
+
 Failed backups skip both retention and sync. Retention runs before sync; if NAS
 sync fails, the wrapper exits nonzero, keeps the completed local backup, and the
 NAS may remain out of date until the next successful run. A lock prevents

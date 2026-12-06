@@ -224,7 +224,7 @@ function mirror_nas {
         SSH_TRANSPORT+=" -o BatchMode=no -o PasswordAuthentication=yes -o PreferredAuthentications=password -o PubkeyAuthentication=no -o NumberOfPasswordPrompts=1"
     fi
     echo "Mirroring completed backups to $NAS_DEST"
-    "${AUTH_COMMAND[@]}" rsync -a --no-owner --no-group --delete-delay "${PASSWORD_OPTIONS[@]}" \
+    "${AUTH_COMMAND[@]}" rsync -a --omit-dir-times --no-owner --no-group --delete-delay "${PASSWORD_OPTIONS[@]}" \
         --exclude='.mediawiki-backup.*' --exclude='.incomplete.*' \
         --exclude='.mediawiki-nas.lock' --exclude='completed/' \
         -e "$SSH_TRANSPORT" -- "$BACKUP_DIR/" "$NAS_DEST/"

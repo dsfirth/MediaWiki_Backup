@@ -3,6 +3,7 @@ import hashlib
 import os
 import re
 import shutil
+import subprocess
 import unittest
 
 import test_backup_restore as fixtures
@@ -260,6 +261,26 @@ sys.exit(subprocess.run(
                 self.assertEqual(file.read_bytes(),
                                  (destination / file.name).read_bytes())
         self.assertTrue(self.sshpass_log.exists())
+
+        os.utime(self.backups, (123456789, 123456789))
+        for file in self.backups.iterdir():
+            os.utime(file, (234567890, 234567890))
+        os.utime(destination, (345678901, 345678901))
+        result = subprocess.run(
+            ["bash", "-c",
+             'source "$1"; BACKUP_DIR=$2; NAS_DEST=backup@nas.test::home/backup; '
+             'MODULE_MODE=true; PASSWORD_FILE_SET=false; SSH_PASSWORD_FILE_SET=false; '
+             'mirror_nas',
+             "test", str(fixtures.ROOT / "backup-and-sync.sh"), str(self.backups)],
+            env=dict(self.env, REAL_RSYNC=real_rsync, RSYNC_DAEMON_CONFIG=str(config)),
+            text=True, capture_output=True, timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotEqual(destination.stat().st_mtime_ns,
+                            self.backups.stat().st_mtime_ns)
+        for file in self.backups.iterdir():
+            self.assertEqual((destination / file.name).stat().st_mtime_ns,
+                             file.stat().st_mtime_ns)
 
     def test_failed_sync_keeps_completed_local_backup_and_returns_failure(self):
         result = self.run_nas(FAIL_RSYNC="1")
