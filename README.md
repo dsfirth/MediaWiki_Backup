@@ -7,6 +7,73 @@ https://github.com/samwilson/MediaWiki_Backup
 
 For usage, run `backup.sh` with no arguments.
 
+Retention and NAS sync
+---------------------
+
+`backup-and-sync.sh` is an optional wrapper; the original scripts remain usable on
+their own. It runs `backup.sh`, keeps the newest N completed backup sets, and
+mirrors those retained sets to a dedicated NAS directory using rsync over
+password-authenticated SSH. `-s`, `-c`, `-f`, and `-p` are forwarded to `backup.sh`;
+without those flags, backup behavior is unchanged.
+
+Install `rsync`, `sshpass`, OpenSSH's `ssh` client, and `flock` on the machine
+running the backups. The NAS must support SSH password authentication and have
+rsync available. No software needs to be installed on a separate development
+machine to run the isolated tests.
+
+First, create a **dedicated** destination directory on the NAS, writable by its
+backup account. Connect interactively as the same local account that runs cron:
+
+```bash
+ssh NAS_USER@NAS_HOST
+```
+
+Verify the NAS host-key fingerprint through a trusted source before accepting
+it. The wrapper requires an already trusted host key and refuses unknown or
+changed keys. Use a host alias in `~/.ssh/config` if you need a custom SSH port.
+The `-r` destination accepts a hostname, IPv4 address, or SSH host alias and an
+absolute path without spaces or `.` / `..` components.
+
+For cron, create an owner-only NAS SSH password file using the hidden-prompt
+procedure in **MySQL credentials** below, substituting the NAS password for the
+MySQL password. The two passwords serve different accounts; use separate files.
+Pass the printed NAS password-file path with `-P`. Interactive wrapper runs
+without `-P` prompt for the NAS password instead. Passwords are supplied to
+`sshpass` through a file descriptor, not arguments or environment variables.
+
+For example, keep seven backups:
+
+```bash
+bash backup-and-sync.sh -w /var/www/wiki -d "$HOME/backup/MediaWiki" -n 7 \
+    -r 'NAS_USER@NAS_HOST:/NAS_BACKUP_DIR' -P /path/to/nas-password
+```
+
+A corresponding cron entry, with placeholders replaced, is:
+
+```cron
+0 2 * * * /bin/bash "$HOME/GitHub/MediaWiki_Backup/backup-and-sync.sh" -d "$HOME/backup/MediaWiki" -w /var/www/wiki -n 7 -r 'NAS_USER@NAS_HOST:/NAS_BACKUP_DIR' -P /path/to/nas-password
+```
+
+Each run creates a uniquely timestamped set under `<backup-dir>/completed/`,
+including when several backups run on the same day. A set is counted as one
+backup whether it contains separate exports or one combined archive. Only
+timestamped directories marked by this wrapper are pruned; existing flat backup
+files are neither counted nor deleted. Keep the backup directory outside the
+wiki installation. Do not mix unrelated files into `completed/`.
+
+**The NAS destination is a mirror, not an append-only archive.** Rsync deletes
+files there that are absent locally, including unrelated files. Never point
+`-r` at the NAS root or a shared directory. Decreasing N expires older sets
+after the next successful backup.
+
+Failed backups skip both retention and sync. Retention runs before sync; if NAS
+sync fails, the wrapper exits nonzero, keeps the completed local backup, and the
+NAS may remain out of date until the next successful run. A lock prevents
+overlapping wrapper runs for the same backup directory. Do not simultaneously
+run independent backup jobs against the same wiki. Temporary incomplete
+directories are removed on failure and handled interruption, but may remain
+after a forced kill or power loss; they are never counted or synced.
+
 MySQL credentials
 -----------------
 
