@@ -2,6 +2,7 @@ import gzip
 import io
 import os
 from pathlib import Path
+import re
 import subprocess
 import tarfile
 import tempfile
@@ -34,8 +35,14 @@ class BackupRestoreTests(unittest.TestCase):
         self.bin = self.root / "bin"
         self.bin.mkdir()
         self.log = self.root / "commands.log"
+        self.client_args = self.root / "client-args.log"
+        self.options_paths = self.root / "options-paths.log"
+        self.options_contents = self.root / "synthetic-options.log"
         self.env = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}",
-                        CALL_LOG=str(self.log), TMPDIR=str(self.root))
+                        CALL_LOG=str(self.log), TMPDIR=str(self.root),
+                        CLIENT_ARGS_LOG=str(self.client_args),
+                        OPTIONS_PATH_LOG=str(self.options_paths),
+                        OPTIONS_CONTENT_LOG=str(self.options_contents))
         real_tar = subprocess.check_output(
             ["sh", "-c", "command -v tar"], text=True).strip()
         real_rm = subprocess.check_output(
@@ -43,6 +50,27 @@ class BackupRestoreTests(unittest.TestCase):
         stub = """#!/bin/bash
 name=${0##*/}
 printf '%s %s\\n' "$name" "$*" >> "$CALL_LOG"
+if [ "$name" = mysql ] || [ "$name" = mysqldump ]; then
+    if [[ "$1" != --defaults-extra-file=* ]]; then
+        echo 'Client options file must be the first argument' >&2
+        exit 40
+    fi
+    for argument in "$@"; do
+        if [[ "$argument" == --password* || "$argument" == -p* ]]; then
+            echo 'Password argument passed to a MySQL client' >&2
+            exit 40
+        fi
+    done
+    options=${1#*=}
+    if [ ! -f "$options" ] || [ -L "$options" ] ||
+        [ "$(stat -c %a -- "$options")" != 600 ]; then
+        echo 'Client options file must exist with mode 600' >&2
+        exit 40
+    fi
+    printf '%s\\0' "$name" "$@" '' >> "$CLIENT_ARGS_LOG"
+    printf '%s\\n' "$options" >> "$OPTIONS_PATH_LOG"
+    cat "$options" >> "$OPTIONS_CONTENT_LOG"
+fi
 if [ "$name" = mysql ]; then
     if [ -n "$SQL_LOG" ]; then
         cat >> "$SQL_LOG"
@@ -68,9 +96,13 @@ case "$name" in
         exec REAL_TAR "$@";;
     gunzip) exec gzip -dc "$@";;
     rm) exec REAL_RM "$@";;
+    mktemp) exec REAL_MKTEMP "$@";;
 esac
 """.replace("REAL_TAR", real_tar).replace("REAL_RM", real_rm)
-        for command in ("mysqldump", "php", "mysql", "tar", "gunzip", "rm"):
+        real_mktemp = subprocess.check_output(
+            ["sh", "-c", "command -v mktemp"], text=True).strip()
+        stub = stub.replace("REAL_MKTEMP", real_mktemp)
+        for command in ("mysqldump", "php", "mysql", "tar", "gunzip", "rm", "mktemp"):
             script = self.bin / command
             script.write_text(stub)
             script.chmod(0o700)
@@ -95,6 +127,12 @@ esac
         self.assertEqual(list(self.backups.iterdir()), [])
         self.assertNotIn(READ_ONLY, self.settings.read_text())
         self.assertTrue(self.settings.read_text().endswith("?>\n"))
+        self.assert_options_removed()
+
+    def assert_options_removed(self):
+        if self.options_paths.exists():
+            for path in self.options_paths.read_text().splitlines():
+                self.assertFalse(Path(path).exists(), path)
 
     def make_archive(self, *, corrupt_sql=False, images_only=False,
                      missing_settings=False, missing_sql=False):
@@ -126,6 +164,7 @@ esac
     def assert_restore_failed(self, result):
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertFalse(list(self.root.glob("mediawiki-restore.*")))
+        self.assert_options_removed()
 
     def test_database_and_xml_pipeline_failures(self):
         for command in ("mysqldump", "php"):
@@ -194,6 +233,137 @@ esac
         self.assertNotIn(READ_ONLY, (destination / "LocalSettings.php").read_text())
         self.assertEqual((destination / "images" / "example.txt").read_text(), "image")
         self.assertFalse(list(self.root.glob("mediawiki-restore.*")))
+        self.assert_options_removed()
+        arguments = self.client_args.read_bytes()
+        self.assertNotIn(b"test-only", arguments)
+        self.assertNotIn(b"--password", arguments)
+        self.assertIn('password="test-only"\n', self.options_contents.read_text())
+        self.assertIn('user="root"\n', self.options_contents.read_text())
+        with tarfile.open(archive, "r:gz") as combined:
+            self.assertEqual(sorted(combined.getnames()), [
+                "test.prefix-database_binary.sql.gz",
+                "test.prefix-filesystem.tar.gz",
+                "test.prefix-pages.xml.gz",
+            ])
+            with tarfile.open(fileobj=combined.extractfile(
+                    "test.prefix-filesystem.tar.gz"), mode="r:gz") as filesystem:
+                self.assertFalse(any(".mysql-client." in name
+                                     for name in filesystem.getnames()))
+
+    def test_option_file_escapes_values_without_injecting_options(self):
+        values = [
+            "",
+            " plain password ",
+            "quotes\"' #;=[]$`",
+            "back\\slash\\n\\s\\b",
+            "line\nbreak\rwith\ttab\bbackspace",
+            "x\"\n[client]\npassword=injected",
+        ]
+        escapes = {"n": "\n", "r": "\r", "t": "\t", "b": "\b",
+                   "\\": "\\", '"': '"'}
+        for value in values:
+            with self.subTest(value=value):
+                result = subprocess.run(
+                    ["bash", "-c",
+                     'source "$1"; create_mysql_options "$2" "$3" "$4" "$5" '
+                     '|| exit $?; printf "%s\\n" "$MYSQL_OPTIONS_FILE"',
+                     "test", str(ROOT / "backup.sh"), str(self.root),
+                     value, value, value],
+                    text=True, capture_output=True,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                options = Path(result.stdout.strip())
+                self.assertEqual(options.stat().st_mode & 0o777, 0o600)
+                lines = options.read_text().splitlines()
+                self.assertEqual(len(lines), 4)
+                self.assertEqual(lines[0], "[client]")
+                for key, line in zip(("user", "password", "host"), lines[1:]):
+                    self.assertTrue(line.startswith(f'{key}="'))
+                    self.assertTrue(line.endswith('"'))
+                    encoded = line[len(key) + 2:-1]
+                    decoded = re.sub(r'\\(.)', lambda match: escapes[match[1]],
+                                     encoded)
+                    self.assertEqual(decoded, value)
+                options.unlink()
+
+    def test_root_password_file_keeps_password_out_of_arguments(self):
+        archive = self.make_archive()
+        password_file = self.root / "root password"
+        password_file.write_text(" root\\test-only #;\t \n")
+        password_file.chmod(0o600)
+        result = self.restore(archive, self.root / "restored",
+                              "-P", password_file, "-d", "-u")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn(b"root\\test-only", self.client_args.read_bytes())
+        self.assertNotIn("root\\test-only", result.stdout + result.stderr)
+        self.assertEqual(self.options_contents.read_text().count(
+            'password=" root\\\\test-only #;\\t "\n'), 5)
+        self.assertEqual(password_file.read_text(), " root\\test-only #;\t \n")
+        self.assert_options_removed()
+
+    def test_invalid_root_password_files_stop_before_restore(self):
+        archive = self.make_archive()
+        password_file = self.root / "root-password"
+        for mode, contents, extra in (
+                (0o644, "test-root-only\n", ()),
+                (0o600, "two\nlines\n", ()),
+                (0o600, "test-root-only\n", ("-p", "test-root-only"))):
+            with self.subTest(mode=mode, contents=contents, extra=extra):
+                password_file.write_text(contents)
+                password_file.chmod(mode)
+                destination = self.root / "restored"
+                result = self.restore(archive, destination,
+                                      "-P", password_file, *extra)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(destination.exists())
+                self.assertFalse(self.client_args.exists())
+        password_link = self.root / "root-password-link"
+        password_link.symlink_to(password_file)
+        for path in (password_link, self.root / "missing-password", ""):
+            with self.subTest(path=path):
+                result = self.restore(archive, self.root / "restored", "-P", path)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(self.client_args.exists())
+
+    def test_read_only_root_password_file_accepts_empty_and_unterminated_values(self):
+        archive = self.make_archive()
+        password_file = self.root / "root-password"
+        for contents in ("", "test-root-only"):
+            with self.subTest(contents=contents):
+                if password_file.exists():
+                    password_file.chmod(0o600)
+                password_file.write_text(contents)
+                password_file.chmod(0o400)
+                self.options_contents.write_text("")
+                result = self.restore(archive, self.root / "restored",
+                                      "-P", password_file)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(f'password="{contents}"\n',
+                              self.options_contents.read_text())
+                self.assert_options_removed()
+
+    def test_option_file_creation_failure_stops_before_client_calls(self):
+        for script in ("backup", "restore"):
+            with self.subTest(script=script):
+                # Override only the credential-file allocation, not staging.
+                command = self.bin / "mktemp"
+                original = command.read_text()
+                command.write_text(original.replace(
+                    'name=${0##*/}',
+                    'name=${0##*/}\n'
+                    'if [[ "$*" == *".mysql-client."* ]]; then exit 19; fi'))
+                try:
+                    if script == "backup":
+                        result = self.backup()
+                        self.assert_no_partial_backup()
+                    else:
+                        result = self.restore(self.make_archive(),
+                                              self.root / "restored")
+                        self.assert_restore_failed(result)
+                    self.assertEqual(result.returncode, 19)
+                    self.assertFalse(self.client_args.exists())
+                finally:
+                    command.write_text(original)
 
     def test_corrupt_sql_is_rejected_before_filesystem_changes(self):
         archive = self.make_archive(corrupt_sql=True)
