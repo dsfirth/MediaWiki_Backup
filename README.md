@@ -17,8 +17,8 @@ mirrors those retained sets to a dedicated NAS directory using rsync over SSH.
 without those flags, backup behavior is unchanged.
 
 Install `rsync`, OpenSSH's `ssh` client, and `flock` on the machine running the
-backups. Single-colon mode also requires `sshpass` and NAS SSH password
-authentication. The NAS needs rsync available in either mode.
+backups. Password-based SSH login (single-colon mode or module mode with `-S`)
+also requires `sshpass`. The NAS needs rsync available in either mode.
 
 First, create a **dedicated** destination directory on the NAS, writable by its
 backup account. Connect interactively as the same local account that runs cron:
@@ -39,16 +39,20 @@ There are two destination formats, with different meanings for `-P`:
   **SSH login password**, supplied to `sshpass` through a file descriptor.
 - `user@host::module/subdirectory`: rsync module transfer **over SSH**, matching
   `rsync -e ssh --password-file=FILE ... user@host::module/subdirectory`.
-  `-P` contains the **rsync module password**, passed as `--password-file`.
-  SSH authenticates separately using your existing configuration. Cron requires
-  SSH login to work unattended, typically using an SSH key. `module` is a name
-  from the NAS rsync configuration, not an absolute filesystem directory.
+  `-S` contains the **SSH login password**, supplied through a file descriptor.
+  Without `-S`, SSH uses its normal authentication, such as an SSH key.
+  `-P` is optional and supplies a **rsync module password** only if the NAS module
+  requires one. Many modules require no separate authentication; omit `-P` for
+  those. `module` is a name from the NAS rsync configuration, not an absolute
+  filesystem directory.
 
 Create the password file as the cron account using a text editor: put only the
 appropriate password on one line, save it outside the wiki and repository, and
 set permissions to `600` (owner read/write only). A file such as `~/.nasrc` is
-fine; pass `-P "$HOME/.nasrc"`. Mode `400` is also accepted. The password must not
-appear in the command itself. Interactive runs without `-P` prompt instead.
+fine. Use `-P "$HOME/.nasrc"` for single-colon SSH login, or
+`-S "$HOME/.nasrc"` for module-mode SSH login. Mode `400` is also accepted. The
+password must not appear in the command itself. Interactive single-colon runs
+without `-P` prompt instead.
 
 For example, keep seven backups:
 
@@ -63,22 +67,35 @@ A corresponding cron entry, with placeholders replaced, is:
 0 2 * * * /bin/bash "$HOME/GitHub/MediaWiki_Backup/backup-and-sync.sh" -d "$HOME/backup/MediaWiki" -w /var/www/wiki -n 7 -r 'NAS_USER@NAS_HOST:/NAS_BACKUP_DIR' -P /path/to/nas-password
 ```
 
-For an existing rsync module setup, use double colons and keep its module path:
+For a module that needs no separate rsync login, use double colons and provide
+only the SSH password file:
 
 ```cron
-0 2 * * * /bin/bash "$HOME/GitHub/MediaWiki_Backup/backup-and-sync.sh" -d "$HOME/backup/MediaWiki" -w /var/www/wiki -n 7 -r 'NAS_USER@NAS_HOST::MODULE/backup/' -P "$HOME/.nasrc"
+0 2 * * * /bin/bash "$HOME/GitHub/MediaWiki_Backup/backup-and-sync.sh" -d "$HOME/backup/MediaWiki" -w /var/www/wiki -n 7 -r 'NAS_USER@NAS_HOST::MODULE/backup/' -S "$HOME/.nasrc"
 ```
 
-For this entry, `.nasrc` must contain the same module password as the password
-file used by your previously working `rsync --password-file` command. This mode
-does not use `sshpass` or disable SSH key authentication.
+For this entry, `.nasrc` contains only the NAS **SSH login password**. A previous
+`rsync --password-file` option does not establish that module authentication is
+enabled: modules without authentication ignore that file.
 
-Each run creates a uniquely timestamped set under `<backup-dir>/completed/`,
-including when several backups run on the same day. A set is counted as one
-backup whether it contains separate exports or one combined archive. Only
-timestamped directories marked by this wrapper are pruned; existing flat backup
-files are neither counted nor deleted. Keep the backup directory outside the
-wiki installation. Do not mix unrelated files into `completed/`.
+If the module also requires its own password, add `-P /path/to/module-password`.
+When both passwords happen to be identical, `-S` and `-P` can use the same file.
+Without `-S`, existing SSH key/configuration authentication is left unchanged.
+Unattended module runs without `-P` fail rather than prompt if the server
+unexpectedly requires module authentication.
+
+Archives stay directly in the directory supplied with `-d`, using the original
+`backup.sh` filenames. No `completed/` directory is created. A backup is the
+three exports sharing a prefix (SQL, XML, and images/filesystem), or one combined
+`<prefix>-mediawiki_backup.tar.gz` archive. Both existing flat backups and new
+backups count toward N. Retention removes all matching archive files for the
+oldest prefixes, ordered by each set's newest file modification time.
+
+The original prefix behavior is unchanged: the default is the date, so another
+run on the same day replaces that day's archives rather than creating another
+backup. Use a distinct `-p` prefix if you want a separate backup. Keep the backup
+directory outside the wiki installation. Unrecognized files and symlinks are
+not deleted by local retention.
 
 **The NAS destination is a mirror, not an append-only archive.** Rsync deletes
 files there that are absent locally, including unrelated files. Never point
@@ -88,10 +105,16 @@ after the next successful backup.
 Failed backups skip both retention and sync. Retention runs before sync; if NAS
 sync fails, the wrapper exits nonzero, keeps the completed local backup, and the
 NAS may remain out of date until the next successful run. A lock prevents
-overlapping wrapper runs for the same backup directory. Do not simultaneously
-run independent backup jobs against the same wiki. Temporary incomplete
-directories are removed on failure and handled interruption, but may remain
-after a forced kill or power loss; they are never counted or synced.
+overlapping wrapper runs for the same backup directory. It lives under
+`~/.cache/mediawiki-backup/`, outside the backup directory; its filename is a
+hash of the backup path. Do not simultaneously run independent backup jobs
+against the same wiki.
+
+The original script handles temporary export files and cleanup. Temporary
+export directories and artifacts from the earlier wrapper layout
+(`completed/`, `.incomplete.*`, and `.mediawiki-nas.lock`) are excluded from NAS
+sync. The wrapper does not delete existing folders or lock files from that old
+layout; it no longer creates them.
 
 MySQL credentials
 -----------------
