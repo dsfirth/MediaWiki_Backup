@@ -2,7 +2,7 @@
 
 function usage_nas {
     cat <<'EOF'
-Usage: bash backup-nas.sh -w wiki-dir -d backup-dir -n count
+Usage: bash backup-and-sync.sh -w wiki-dir -d backup-dir -n count
                           -r user@host:/dedicated/path [-P ssh-password-file]
                           [-s] [-c] [-f] [-p prefix]
 

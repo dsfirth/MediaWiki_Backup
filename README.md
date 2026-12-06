@@ -10,7 +10,7 @@ For usage, run `backup.sh` with no arguments.
 Retention and NAS sync
 ---------------------
 
-`backup-nas.sh` is an optional wrapper; the original scripts remain usable on
+`backup-and-sync.sh` is an optional wrapper; the original scripts remain usable on
 their own. It runs `backup.sh`, keeps the newest N completed backup sets, and
 mirrors those retained sets to a dedicated NAS directory using rsync over
 password-authenticated SSH. `-s`, `-c`, `-f`, and `-p` are forwarded to `backup.sh`;
@@ -44,14 +44,14 @@ without `-P` prompt for the NAS password instead. Passwords are supplied to
 For example, keep seven backups:
 
 ```bash
-bash backup-nas.sh -w /var/www/wiki -d "$HOME/backup/MediaWiki" -n 7 \
+bash backup-and-sync.sh -w /var/www/wiki -d "$HOME/backup/MediaWiki" -n 7 \
     -r 'NAS_USER@NAS_HOST:/NAS_BACKUP_DIR' -P /path/to/nas-password
 ```
 
 A corresponding cron entry, with placeholders replaced, is:
 
 ```cron
-0 2 * * * /bin/bash "$HOME/GitHub/MediaWiki_Backup/backup-nas.sh" -d "$HOME/backup/MediaWiki" -w /var/www/wiki -n 7 -r 'NAS_USER@NAS_HOST:/NAS_BACKUP_DIR' -P /path/to/nas-password
+0 2 * * * /bin/bash "$HOME/GitHub/MediaWiki_Backup/backup-and-sync.sh" -d "$HOME/backup/MediaWiki" -w /var/www/wiki -n 7 -r 'NAS_USER@NAS_HOST:/NAS_BACKUP_DIR' -P /path/to/nas-password
 ```
 
 Each run creates a uniquely timestamped set under `<backup-dir>/completed/`,

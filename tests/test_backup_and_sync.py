@@ -1,11 +1,10 @@
 import fcntl
-from pathlib import Path
 import unittest
 
 import test_backup_restore as fixtures
 
 
-class BackupNasTests(unittest.TestCase):
+class BackupAndSyncTests(unittest.TestCase):
     run_script = fixtures.BackupRestoreTests.run_script
 
     def setUp(self):
@@ -57,7 +56,7 @@ printf '%s\\0' "$@" >> "$SSH_LOG"
 
     def run_nas(self, *args, count="2", **env):
         return self.run_script(
-            "backup-nas.sh", "-w", self.wiki, "-d", self.backups,
+            "backup-and-sync.sh", "-w", self.wiki, "-d", self.backups,
             "-n", count, "-r", "backup@nas.test:/mediawiki-backups",
             "-P", self.password_file, "-p", "test.prefix", *args, **env,
         )
