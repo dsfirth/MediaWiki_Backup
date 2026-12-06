@@ -76,7 +76,7 @@ function get_options {
 
 function execute_sql {
     SQL_STATEMENT=$1
-    echo "Executing statement : '$SQL_STATEMENT'"
+    echo "Executing database statement"
     printf '%s\n' "$SQL_STATEMENT" | mysql -u root --password="$MYSQL_ROOT_PWD" --host="$DB_HOST"
 }
   

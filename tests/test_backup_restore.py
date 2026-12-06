@@ -44,7 +44,11 @@ class BackupRestoreTests(unittest.TestCase):
 name=${0##*/}
 printf '%s %s\\n' "$name" "$*" >> "$CALL_LOG"
 if [ "$name" = mysql ]; then
-    cat >/dev/null
+    if [ -n "$SQL_LOG" ]; then
+        cat >> "$SQL_LOG"
+    else
+        cat >/dev/null
+    fi
 fi
 if [ "$FAIL_COMMAND" = "$name" ]; then
     exit 17
@@ -237,6 +241,26 @@ esac
                 calls = [line for line in self.log.read_text().splitlines()
                          if line.startswith("mysql ")]
                 self.assertEqual(len(calls), 1)
+
+    def test_user_restoration_does_not_log_passwords(self):
+        for failure in ("", "mysql"):
+            with self.subTest(failure=failure):
+                archive = self.make_archive()
+                sql_log = self.root / "synthetic-sql.log"
+                sql_log.write_text("")
+                result = self.restore(
+                    archive, self.root / "restored", "-u", "-p", "test-root-only",
+                    FAIL_COMMAND=failure, SQL_LOG=str(sql_log),
+                )
+                self.assertEqual(result.returncode, 17 if failure else 0)
+                output = result.stdout + result.stderr
+                self.assertNotIn("test-only", output)
+                self.assertNotIn("test-root-only", output)
+                grants = [line for line in sql_log.read_text().splitlines()
+                          if line.startswith("grant ")]
+                self.assertEqual(len(grants), 1 if failure else 3)
+                for grant in grants:
+                    self.assertIn("identified by 'test-only';", grant)
 
     def test_archive_expansion_failure_stops_and_cleans_up(self):
         archive = self.make_archive()
