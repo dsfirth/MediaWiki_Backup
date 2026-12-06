@@ -154,5 +154,34 @@ may override the temporary file's password. Explicit user and host arguments
 retain their previous precedence. The temporary file is not a way to disable
 other configuration or to protect secrets from the running account or root.
 
+Testing
+-------
+
+From the repository root, run the complete suite:
+
+```bash
+python3 -B -m unittest discover -s tests -v
+```
+
+Tests use Python's standard library; no Python packages are required. Run them
+on Linux with Bash, the usual GNU tools (including tar and gzip), and `flock`.
+The `-B` flag avoids creating Python bytecode cache files in the repository.
+
+The suite runs the real backup, restore, and wrapper scripts against temporary
+test files and fake MySQL, PHP, SSH, and sshpass commands. It covers successful
+runs, failed exports/imports, interruptions, credential handling, retention,
+and both NAS destination formats. No real wiki, database, or NAS is contacted.
+
+If rsync is installed, an additional protocol test performs an authenticated
+module transfer between temporary local directories, without opening a network
+listener. That test is skipped when rsync is unavailable; the remaining tests
+still run. Test files and directories are cleaned up automatically.
+
+To run only the wrapper tests:
+
+```bash
+python3 -B -m unittest discover -s tests -p test_backup_and_sync.py -v
+```
+
 Copyright [Sam Wilson](https://meta.wikimedia.org/wiki/User:Samwilson)
 2013 [CC-BY-SA](http://creativecommons.org/licenses/by-sa/3.0/au/)
