@@ -16,13 +16,14 @@ function usage_restore {
     local NAME
     NAME=$(basename -- "$0") || return $?
     cat << EOF
-Usage: $NAME -a backup-archive -w installation/dir [-p mysql-password [-d] [-u]]
+Usage: $NAME -a backup-archive -w installation/dir [-P password-file | -p mysql-password] [-d] [-u]
 
 OPTIONS:
     -h  Show this message.
     -a  The archive containing the backup.
     -w  The wiki installation directory where the backup should be restored.
-    -p  The MySQL root password.
+    -P  Read the MySQL root password from an owner-only, single-line file.
+    -p  The MySQL root password (legacy; exposes it in process arguments).
     -d  Recreate the wiki MySQL database, based on the DB name found in the backup archive.
     -u  Recreate the wiki MySQL user, based on the user found in the backup archive.
 EOF
@@ -34,18 +35,43 @@ EOF
 function get_options {
     RESTORE_USER=
     RESTORE_DB=
+    local ROOT_PASSWORD_ARGUMENT=false ROOT_PASSWORD_FILE ROOT_PASSWORD_FILE_SET=false
+    local -a ROOT_PASSWORD_LINES=()
 
-    while getopts 'hdua:w:p:' OPT; do
+    while getopts 'hdua:w:p:P:' OPT; do
         case $OPT in
             h) usage_restore; exit 1;;
             d) RESTORE_DB=1;;
             u) RESTORE_USER=1;;
             a) ARCHIVE_FILE=$OPTARG;;
             w) INSTALL_DIR=$OPTARG;;
-            p) MYSQL_ROOT_PWD=$OPTARG;;
+            p) MYSQL_ROOT_PWD=$OPTARG; ROOT_PASSWORD_ARGUMENT=true;;
+            P) ROOT_PASSWORD_FILE=$OPTARG; ROOT_PASSWORD_FILE_SET=true;;
             *) usage_restore; exit 1;;
         esac
     done
+    if [ "$ROOT_PASSWORD_FILE_SET" = true ]; then
+        if [ "$ROOT_PASSWORD_ARGUMENT" = true ]; then
+            echo "Use either -p or -P, not both" >&2
+            exit 1
+        fi
+        if [ ! -f "$ROOT_PASSWORD_FILE" ] || [ -L "$ROOT_PASSWORD_FILE" ] ||
+            [ ! -r "$ROOT_PASSWORD_FILE" ] ||
+            [ "$(stat -c %u -- "$ROOT_PASSWORD_FILE")" != "$EUID" ] ||
+            [[ ! "$(stat -c %a -- "$ROOT_PASSWORD_FILE")" =~ ^[46]00$ ]]; then
+            echo "Password file must be a readable regular file owned by you with mode 400 or 600" >&2
+            exit 1
+        fi
+        if ! mapfile -t -n 2 ROOT_PASSWORD_LINES < "$ROOT_PASSWORD_FILE"; then
+            echo "Unable to read the root password file" >&2
+            exit 1
+        fi
+        if [ "${#ROOT_PASSWORD_LINES[@]}" -gt 1 ]; then
+            echo "Password file must contain at most one line" >&2
+            exit 1
+        fi
+        MYSQL_ROOT_PWD=${ROOT_PASSWORD_LINES[0]-}
+    fi
 
     ## Check WIKI_WEB_DIR
     if [ -z "$INSTALL_DIR" ]; then
@@ -77,7 +103,8 @@ function get_options {
 function execute_sql {
     SQL_STATEMENT=$1
     echo "Executing database statement"
-    printf '%s\n' "$SQL_STATEMENT" | mysql -u root --password="$MYSQL_ROOT_PWD" --host="$DB_HOST"
+    printf '%s\n' "$SQL_STATEMENT" |
+        mysql --defaults-extra-file="$MYSQL_OPTIONS_FILE" --user=root --host="$DB_HOST"
 }
   
 function restore_database {
@@ -102,7 +129,8 @@ function restore_database_content {
     fi
 
     echo "Restoring database '$DB_NAME' from file $SQLFILE" 
-    gunzip -c "$SQLFILE" | mysql -u root --password="$MYSQL_ROOT_PWD" --host="$DB_HOST" "$DB_NAME"
+    gunzip -c "$SQLFILE" |
+        mysql --defaults-extra-file="$MYSQL_OPTIONS_FILE" --user=root --host="$DB_HOST" "$DB_NAME"
 }
 
 ################################################################################
@@ -206,6 +234,7 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]];then
 set -o pipefail
 get_options "$@"
 TMP_DIR=
+MYSQL_OPTIONS_FILE=
 trap cleanup_archive_expansion EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
@@ -227,6 +256,8 @@ fi
 
 ## It is now possible to try reading LocalSettings.php
 run_step "Reading wiki settings" get_localsettings_vars || exit $?
+run_step "Preparing MySQL client options" create_mysql_options \
+    "$TMP_DIR" root "$MYSQL_ROOT_PWD" "$DB_HOST" || exit $?
 
 if [ -n "$RESTORE_DB" ];then
     run_step "Creating database" restore_database || exit $?

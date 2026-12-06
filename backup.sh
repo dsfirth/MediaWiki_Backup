@@ -192,16 +192,43 @@ function toggle_read_only {
 }
 
 ################################################################################
+## MySQL client option files
+function write_mysql_option {
+    local KEY=$1 VALUE=$2
+    VALUE=${VALUE//\\/\\\\}
+    VALUE=${VALUE//\"/\\\"}
+    VALUE=${VALUE//$'\n'/\\n}
+    VALUE=${VALUE//$'\r'/\\r}
+    VALUE=${VALUE//$'\t'/\\t}
+    VALUE=${VALUE//$'\b'/\\b}
+    printf '%s="%s"\n' "$KEY" "$VALUE"
+}
+
+function create_mysql_options {
+    local DIRECTORY=$1 USERNAME=$2 PASSWORD=$3 HOST=$4
+    MYSQL_OPTIONS_FILE=$(mktemp "$DIRECTORY/.mysql-client.XXXXXXXX") || return $?
+    if ! {
+        printf '[client]\n' &&
+        write_mysql_option user "$USERNAME" &&
+        write_mysql_option password "$PASSWORD" &&
+        write_mysql_option host "$HOST"
+    } > "$MYSQL_OPTIONS_FILE"; then
+        echo "Unable to write MySQL client options" >&2
+        return 1
+    fi
+}
+
+################################################################################
 ## Dump database to SQL
 ## Kudos to https://github.com/milkmiruku/backup-mediawiki
 function export_sql {
     SQLFILE=$BACKUP_PREFIX"-database_$DB_CHARSET.sql.gz"
     echo "Dumping database to $SQLFILE"
-    nice -n 19 mysqldump --single-transaction \
+    nice -n 19 mysqldump --defaults-extra-file="$MYSQL_OPTIONS_FILE" \
+        --single-transaction \
         --default-character-set="$DB_CHARSET" \
         --host="$DB_HOST" \
         --user="$DB_USER" \
-        --password="$DB_PASS" \
         --no-tablespaces \
         "$DB_NAME" | gzip -9 > "$SQLFILE"
 
@@ -212,6 +239,8 @@ function export_sql {
         echo "MySQL Dump failed! (return code of MySQL: $MySQL_RET_CODE)" 1>&2
         return "$ERR_NUM"
     fi
+    rm -- "$MYSQL_OPTIONS_FILE" || return $?
+    MYSQL_OPTIONS_FILE=
     RUNNING_FILES+=("$SQLFILE")
 }
 
@@ -314,6 +343,7 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]];then
 set -o pipefail
 get_options "$@"
 STAGING_DIR=
+MYSQL_OPTIONS_FILE=
 BACKUP_READ_ONLY_ADDED=false
 trap cleanup_backup EXIT
 trap 'exit 130' INT
@@ -325,6 +355,8 @@ run_step "Enabling read-only mode" toggle_read_only ON || exit $?
 # Exports
 RUNNING_FILES=()
 BACKUP_PREFIX=$STAGING_DIR/$PREFIX
+run_step "Preparing MySQL client options" create_mysql_options \
+    "$STAGING_DIR" "$DB_USER" "$DB_PASS" "$DB_HOST" || exit $?
 run_step "SQL export" export_sql || exit $?
 run_step "XML export" export_xml || exit $?
 
